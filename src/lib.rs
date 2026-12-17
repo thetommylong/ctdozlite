@@ -71,6 +71,9 @@ pub mod llm;
 /// Shared backend for chat/message/reaction banners
 /// (DailyNotifier is intentionally NOT used: its payload is hardcoded generic).
 pub mod os_notify;
+/// Linux X11 WM helpers (EWMH demands-attention clear).
+#[cfg(target_os = "linux")]
+mod linux_wm;
 pub mod thread_script;
 pub mod tg_bridge;
 

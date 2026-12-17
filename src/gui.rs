@@ -3029,6 +3029,13 @@ pub struct ZaloGuiApp {
     pub(super) app_lock_config: crate::app_lock::AppLockConfig,
     /// Whether the lock screen gate currently hides workspace and login content.
     pub(super) app_locked: bool,
+    /// Last-frame OS focus (`ctx.input focused`), not lock-gated — clears sticky urgency.
+    window_was_os_focused: bool,
+    /// True after `RequestUserAttention` until we Reset / clear EWMH demands-attention.
+    user_attention_armed: bool,
+    /// Debug-only: fire Informational attention at this `ctx.input time` (Ctrl+Shift+U).
+    #[cfg(debug_assertions)]
+    pending_demo_attention_at: Option<f64>,
     /// Ephemeral UI state for passcode entry, activity tracking, and settings drafts.
     pub(super) app_lock_ui: AppLockUiState,
     pub(super) unlocked_hidden_threads: HashSet<String>,
@@ -3505,6 +3512,11 @@ impl ZaloGuiApp {
             win_resize_drag: None,
             app_lock_config,
             app_locked: start_locked,
+            // Assume focused at startup so first frame does not spuriously Reset urgency.
+            window_was_os_focused: true,
+            user_attention_armed: false,
+            #[cfg(debug_assertions)]
+            pending_demo_attention_at: None,
             app_lock_ui: AppLockUiState {
                 focus_requested: start_locked,
                 corrupted_config: corrupted,
@@ -5059,6 +5071,20 @@ impl ZaloGuiApp {
         combine_effective_focus(ctx.input(|i| i.focused), self.app_locked)
     }
 
+    fn arm_user_attention(&mut self, ctx: &egui::Context, kind: egui::UserAttentionType) {
+        self.user_attention_armed = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(kind));
+    }
+
+    fn clear_user_attention(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        self.user_attention_armed = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+            egui::UserAttentionType::Reset,
+        ));
+        #[cfg(target_os = "linux")]
+        crate::linux_wm::clear_demands_attention(frame);
+    }
+
     /// Return whether notification previews and toast text must be masked while locked.
     pub(super) fn should_mask_notifications(&self) -> bool {
         self.app_locked && self.app_lock_config.hide_notifications_when_locked
@@ -6312,9 +6338,10 @@ impl ZaloGuiApp {
                             }
                             ctx.request_repaint();
                             if !is_focused && !parked {
-                                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                                self.arm_user_attention(
+                                    ctx,
                                     egui::UserAttentionType::Informational,
-                                ));
+                                );
                             }
                         }
                         if notify || (parked && unread_changed) {
@@ -7808,9 +7835,7 @@ impl ZaloGuiApp {
                         cam_enabled,
                         true,
                     ));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                        egui::UserAttentionType::Critical,
-                    ));
+                    self.arm_user_attention(ctx, egui::UserAttentionType::Critical);
                 }
                 GuiEvent::CallRejected { code, reason } => {
                     self.status_msg = format!("⚠️ Từ chối cuộc gọi (mã {code}): {reason}");
@@ -8908,11 +8933,42 @@ impl eframe::App for ZaloGuiApp {
 }
 
 impl ZaloGuiApp {
-    fn update_frame(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update_frame(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         #[cfg(windows)]
         self.update_windows_close(ctx);
         if !self.is_parked_in_windows_tray() {
             self.ensure_windows_frameless_subclass(ctx);
+        }
+        // Clear sticky urgency on OS focus gain OR pointer press in this window.
+        // egui `focused` can stay false (FocusFollowsMouse / Below / toast click) while
+        // Plasma keeps `_NET_WM_STATE_DEMANDS_ATTENTION` — winit Reset alone is not enough.
+        let (os_focused, pointer_pressed) =
+            ctx.input(|i| (i.focused, i.pointer.any_pressed()));
+        let focus_gained = os_focused && !self.window_was_os_focused;
+        if focus_gained || (self.user_attention_armed && pointer_pressed) {
+            self.clear_user_attention(ctx, frame);
+        }
+        self.window_was_os_focused = os_focused;
+        #[cfg(debug_assertions)]
+        {
+            // Ctrl+Shift+U → arm Informational attention in 2s so you can alt-tab away first.
+            if ctx.input(|i| {
+                (i.modifiers.ctrl || i.modifiers.command)
+                    && i.modifiers.shift
+                    && i.key_pressed(Key::U)
+            }) {
+                let fire_at = ctx.input(|i| i.time) + 2.0;
+                self.pending_demo_attention_at = Some(fire_at);
+                self.show_toast(
+                    "Demo urgency: yêu cầu chú ý sau 2 giây — hãy chuyển sang cửa sổ khác.",
+                );
+            }
+            if let Some(fire_at) = self.pending_demo_attention_at {
+                if ctx.input(|i| i.time) >= fire_at {
+                    self.pending_demo_attention_at = None;
+                    self.arm_user_attention(ctx, egui::UserAttentionType::Informational);
+                }
+            }
         }
         self.memory_compact_ticks = self.memory_compact_ticks.wrapping_add(1);
         if self.memory_compact_ticks == 16 || self.memory_compact_ticks % 128 == 0 {
